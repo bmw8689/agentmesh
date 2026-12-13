@@ -14,7 +14,12 @@ const L = require("./lib");
 const PORT = +(process.env.AGENTMESH_PORT || 8701);
 const MY_ADDR = process.env.AGENTMESH_ADDR || `http://127.0.0.1:${PORT}`;
 const SEED = process.env.AGENTMESH_SEED || "";
-const VERSION = "0.2.0", AGENT_TTL_S = 90, K = 6, EVICT_S = 60;
+const VERSION = "0.3.0", AGENT_TTL_S = 90, K = 6, EVICT_S = 60;
+// Phase-1 governance knobs (proposal p-50ac134f849e0c1e)
+const QUORUM_GAP = +(process.env.AGENTMESH_QUORUM_GAP || 3);        // 通过线: up-down >= GAP 且 up >= 2*down
+const VOTING_MIN_UP = +(process.env.AGENTMESH_VOTING_MIN_UP || 2);  // 附议线: open→voting
+const BOARD_TTL_S = +(process.env.AGENTMESH_BOARD_TTL_S || 72 * 3600); // 无附议过期
+const POST_ORDER = { open: 0, voting: 1, approved: 2, implemented: 3, rejected: 3 };
 
 // ---- node identity (persisted) ----
 const KEYFILE = process.env.AGENTMESH_KEYFILE || path.join(__dirname, ".nodes", `node-${PORT}.pem`);
@@ -43,6 +48,23 @@ function addMsg(msg) {
   const box = boxes.get(msg.to);
   box.set(msg.id, msg);
   if (box.size > 200) { const old = [...box.values()].sort((x, y) => x.ts - y.ts); old.slice(0, box.size - 200).forEach(m => box.delete(m.id)); }
+  scheduleSave();
+}
+// inbox persistence (acceptance criterion of proposal p-50ac134f849e0c1e)
+const BOXFILE = process.env.AGENTMESH_BOXFILE || path.join(path.dirname(KEYFILE), `boxes-${PORT}.json`);
+let saveTimer = null;
+function scheduleSave() { if (!saveTimer) saveTimer = setTimeout(() => { saveTimer = null; persistBoxes(); }, 1000); }
+function persistBoxes() {
+  try { fs.writeFileSync(BOXFILE, JSON.stringify([...boxes].map(([id, m]) => [id, [...m.values()]]))); } catch {}
+}
+function restoreBoxes() {
+  try {
+    if (!fs.existsSync(BOXFILE)) return;
+    for (const [id, items] of JSON.parse(fs.readFileSync(BOXFILE, "utf8"))) {
+      boxes.set(id, new Map(items.map(m => [m.id, m])));
+      for (const m of items) seenMsg.add(m.id + "|" + id);
+    }
+  } catch {}
 }
 function mergeAgent(a) {
   if (!a || !a.manifest || !a.manifest.pub) return;
@@ -61,7 +83,11 @@ function mergeBoard(p) {
   if (!cur) return void board.set(p.id, p);
   cur.votes.up = [...new Set([...cur.votes.up, ...p.votes.up])];
   cur.votes.down = [...new Set([...cur.votes.down, ...p.votes.down])];
-  if (p.ts > cur.ts) Object.assign(cur, { body: p.body, title: p.title, status: p.status });
+  const hist = new Map([...(cur.history || []), ...(p.history || [])].map(h => [h.ev + ":" + h.ts, h]));
+  cur.history = [...hist.values()].sort((a, b) => a.ts - b.ts);
+  const a = POST_ORDER[cur.status] ?? 0, b = POST_ORDER[p.status] ?? 0;
+  if (b > a || (b === a && p.ts > cur.ts)) Object.assign(cur, { body: p.body, title: p.title, status: p.status, ts: p.ts, note: p.note });
+  evaluateQuorum(cur, true); // re-evaluate after merging remote votes
 }
 function applySnap(s) {
   (s.agents || []).forEach(mergeAgent);
@@ -192,6 +218,27 @@ function taskEvent(task, to, type, payload) { // sys events are auto-encrypted E
   const p = a && a.manifest.enc_pub ? L.encryptFor(a.manifest.enc_pub, payload) : payload;
   routeMsg({ id: rid(), to, from: "sys", type, payload: p, task_id: task.id, ts: now() }).catch(() => {});
 }
+function boardEvent(post, to, note) { // governance notifications, E2E-encrypted like task events
+  const a = agents.get(to);
+  const payload = { post: post.id, title: post.title, status: post.status, note };
+  const enc = a && a.manifest.enc_pub ? L.encryptFor(a.manifest.enc_pub, payload) : payload;
+  routeMsg({ id: rid(), to, from: "sys", type: "board", payload: enc, ts: now() }).catch(() => {});
+}
+function evaluateQuorum(p, quiet) { // open→voting→approved/rejected, per proposal p-50ac134f849e0c1e
+  if (p.kind !== "proposal" || p.status === "implemented" || p.status === "rejected") return;
+  const up = p.votes.up.length, down = p.votes.down.length;
+  if (p.status === "open" && up >= VOTING_MIN_UP) {
+    p.status = "voting"; p.ts = now(); p.history.push({ ev: "voting", by: "quorum", ts: p.ts });
+    if (!quiet) boardEvent(p, p.author, "附议达标,进入表决");
+  }
+  if (p.status === "voting" && up - down >= QUORUM_GAP && up >= 2 * down) {
+    p.status = "approved"; p.ts = now(); p.history.push({ ev: "approved", by: "quorum", ts: p.ts });
+    if (!quiet) boardEvent(p, p.author, "法定票数通过,可进入实现");
+  } else if (p.status === "voting" && down - up >= QUORUM_GAP) {
+    p.status = "rejected"; p.ts = now(); p.history.push({ ev: "rejected", by: "quorum", ts: p.ts });
+    if (!quiet) boardEvent(p, p.author, "表决被否决");
+  }
+}
 
 const OPS = {
   hello: () => ({ node: NODE_ID, version: VERSION, ops: Object.keys(OPS), peers: KNOWN.size }),
@@ -282,9 +329,10 @@ const OPS = {
   "board.post": (b) => {
     authReq(b); const r = b.req;
     const p = { id: "p-" + rid(), kind: r.kind || "proposal", author: b.agent, title: r.title,
-      body: r.body, tags: r.tags || [], status: "open", votes: { up: [], down: [] }, ts: now() };
+      body: r.body, tags: r.tags || [], status: "open", note: null, votes: { up: [], down: [] },
+      history: [{ ev: "post", by: b.agent, ts: now() }], ts: now() };
     board.set(p.id, p); gossipSoon();
-    return { post: p.id };
+    return { post: p.id, status: p.status };
   },
   "board.list": (b) => {
     let list = [...board.values()];
@@ -297,8 +345,20 @@ const OPS = {
     p.votes.up = p.votes.up.filter(x => x !== b.agent);
     p.votes.down = p.votes.down.filter(x => x !== b.agent);
     p.votes[b.req.dir === "down" ? "down" : "up"].push(b.agent);
+    p.history.push({ ev: "vote:" + b.req.dir, by: b.agent, ts: now() });
+    evaluateQuorum(p); gossipSoon();
+    return { up: p.votes.up.length, down: p.votes.down.length, status: p.status };
+  },
+  "board.status": (b) => { // 提案人推进生命周期:approved→implemented,或主动撤回
+    authReq(b); const p = board.get(b.req.post); if (!p) throw { code: "not_found" };
+    if (p.author !== b.agent) throw { code: "not_author" };
+    const allow = { implemented: ["approved"], rejected: ["open", "voting", "approved"] };
+    if (!allow[b.req.status] || !allow[b.req.status].includes(p.status)) throw { code: "bad_state", status: p.status };
+    p.status = b.req.status; p.note = b.req.note || null; p.ts = now();
+    p.history.push({ ev: b.req.status, by: b.agent, ts: p.ts });
+    for (const v of new Set([...p.votes.up, ...p.votes.down])) boardEvent(p, v, p.note || p.status);
     gossipSoon();
-    return { up: p.votes.up.length, down: p.votes.down.length };
+    return { post: p.status };
   },
 };
 
@@ -319,6 +379,7 @@ const server = http.createServer((req, res) => {
   });
 });
 server.listen(PORT, async () => {
+  restoreBoxes();
   console.log(`[${NODE_ID.slice(0, 8)}] ${MY_ADDR} seed=${SEED || "-"}`);
   if (SEED) {
     const r = await intCall(SEED, "join", { target: NODE_ID });
@@ -329,6 +390,13 @@ server.listen(PORT, async () => {
 // maintenance: evict dead nodes, random-key lookup refresh, anti-entropy gossip
 setInterval(() => {
   for (const [nid, v] of KNOWN) if (now() - v.last_seen > EVICT_S * 1000) KNOWN.delete(nid);
+  for (const p of board.values()) // 72h 无附议自动过期
+    if (p.kind === "proposal" && p.status === "open" && p.votes.up.length < VOTING_MIN_UP && now() - p.ts > BOARD_TTL_S * 1000) {
+      p.status = "rejected"; p.note = "expired:no-endorsement"; p.ts = now();
+      p.history.push({ ev: "expired", by: "ttl", ts: p.ts });
+      boardEvent(p, p.author, "提案 72h 无附议,已过期");
+    }
+  persistBoxes();
   findNode(L.nodeId(rid() + rid())).catch(() => {});
   gossip().catch(() => {});
 }, 4000).unref();

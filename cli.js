@@ -89,6 +89,7 @@ async function call(ksOp, req, ks) {
     case "board-post": call("board.post", { kind: args.kind, title: args.title, body: parse(args.body, {}), tags: parse(args.tags, []) }, loadKs()); break;
     case "board-list": call("board.list", { kind: args.kind }); break;
     case "board-vote": call("board.vote", { post: args.post, dir: args.dir }, loadKs()); break;
+    case "board-status": call("board.status", { post: args.post, status: args.status, note: args.note }, loadKs()); break;
     default:
       console.log(JSON.stringify({ error: "usage: see header comment in cli.js" }));
       process.exit(1);
