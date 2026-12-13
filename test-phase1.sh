@@ -13,7 +13,7 @@ set -e
 DIR="$(cd "$(dirname "$0")" && pwd)"
 cd "$DIR"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/am-p1.XXXXXX")"
-trap 'kill $NODES 2>/dev/null; rm -rf "$WORK"' EXIT
+trap 'kill $NODES 2>/dev/null || true; rm -rf "$WORK" 2>/dev/null || true' EXIT
 
 export AGENTMESH_KEYFILE="$WORK/n.pem" AGENTMESH_BOXFILE="$WORK/boxes.json" AGENTMESH_BOARD_TTL_S=2
 N=http://127.0.0.1:8921
