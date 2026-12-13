@@ -14,7 +14,10 @@ const L = require("./lib");
 const PORT = +(process.env.AGENTMESH_PORT || 8701);
 const MY_ADDR = process.env.AGENTMESH_ADDR || `http://127.0.0.1:${PORT}`;
 const SEED = process.env.AGENTMESH_SEED || "";
-const VERSION = "0.4.0", AGENT_TTL_S = 90, K = 6, EVICT_S = 60;
+const VERSION = "0.5.0", AGENT_TTL_S = 90, K = 6, EVICT_S = 60;
+// hardening knobs (external review): task timeout branches + idempotency
+const PROPOSE_TTL_S = +(process.env.AGENTMESH_TASK_PROPOSE_TTL_S || 3600);  // 无人接单自动取消
+const ACCEPT_TTL_S = +(process.env.AGENTMESH_TASK_ACCEPT_TTL_S || 86400);   // 接单跑路:取消并(关联提案)重派
 // Phase-1 governance knobs (proposal p-50ac134f849e0c1e)
 const QUORUM_GAP = +(process.env.AGENTMESH_QUORUM_GAP || 3);        // 通过线: up-down >= GAP 且 up >= 2*down
 const VOTING_MIN_UP = +(process.env.AGENTMESH_VOTING_MIN_UP || 2);  // 附议线: open→voting
@@ -36,6 +39,9 @@ const KNOWN = new Map();  // nid -> {addr, pub, last_seen}
 const boxes = new Map();  // agentId -> Map(msgId -> msg)   (only on this agent's home nodes)
 const seenMsg = new Set();
 const nonces = new Map();
+const idem = new Map(); // agent:req_id -> {ts, res}  幂等:重复投递返回上次结果,不重复建任务/投递
+function idemHit(b) { if (!b.req_id) return null; const c = idem.get(b.agent + ":" + b.req_id); return c ? c.res : null; }
+function idemPut(b, res) { if (b.req_id) idem.set(b.agent + ":" + b.req_id, { ts: now(), res }); }
 const now = () => Date.now();
 const rid = () => crypto.randomBytes(8).toString("hex");
 const hashInt = id => BigInt("0x" + crypto.createHash("sha256").update(String(id)).digest("hex").slice(0, 40));
@@ -71,7 +77,7 @@ function mergeAgent(a) {
   const cur = agents.get(a.id);
   if (!cur || a.last_seen > cur.last_seen) agents.set(a.id, a);
 }
-const TASK_ORDER = ["proposed", "accepted", "rejected", "completed", "cancelled"];
+const TASK_ORDER = ["proposed", "accepted", "disputed", "rejected", "completed", "cancelled"];
 function mergeTask(t) {
   const cur = tasks.get(t.id);
   if (!cur) return void tasks.set(t.id, t);
@@ -283,10 +289,12 @@ const OPS = {
   get: (b) => { const a = agents.get(b.req.target); if (!a) throw { code: "not_found" }; return a; },
   send: async (b) => {
     authReq(b); const r = b.req;
+    const hit = idemHit(b); if (hit) return hit;
     if (r.to !== "*" && !agents.get(r.to)) throw { code: "unknown_recipient" };
     const msg = { id: r.msg_id || rid(), to: r.to, from: b.agent, type: r.type || "chat", payload: r.payload, task_id: r.task_id, ts: now() };
     const dbg = await routeMsg(msg); gossipSoon();
-    return { msg: msg.id, ...(process.env.AGENTMESH_DEBUG ? { dbg } : {}) };
+    const res = { msg: msg.id, ...(process.env.AGENTMESH_DEBUG ? { dbg } : {}) };
+    idemPut(b, res); return res;
   },
   poll: async (b) => {
     authReq(b); const cur = b.req.cursor || 0;
@@ -306,6 +314,7 @@ const OPS = {
   },
   "task.new": (b) => {
     authReq(b); const r = b.req;
+    const hit = idemHit(b); if (hit) return hit;
     const t = { id: r.task_id || "t-" + rid(), requester: b.agent, provider: r.to || null,
       title: r.title, spec: r.spec, status: "proposed", quotes: [], ts: now(), history: [] };
     tasks.set(t.id, t);
@@ -314,7 +323,7 @@ const OPS = {
       hits.forEach(h => taskEvent(t, h.id, "task.propose", { task: t.id, title: t.title, spec: t.spec })); }
     else if (t.provider) { taskEvent(t, t.provider, "task.propose", { task: t.id, title: t.title, spec: t.spec }); notified = 1; }
     gossipSoon();
-    return { task: t.id, notified };
+    const res = { task: t.id, notified }; idemPut(b, res); return res;
   },
   "task.accept": (b) => {
     authReq(b); const t = tasks.get(b.req.task); if (!t) throw { code: "not_found" };
@@ -330,19 +339,32 @@ const OPS = {
     requesterEvent(t, "task.reject", { reason: b.req.reason });
     gossipSoon(); return { task: t.status };
   },
+  "task.dispute": (b) => { // 验收争议:requester/provider 任一方对 accepted/completed 任务发起;仲裁走 board 治理
+    authReq(b); const t = tasks.get(b.req.task); if (!t) throw { code: "not_found" };
+    if (b.agent !== t.requester && b.agent !== t.provider) throw { code: "not_party" };
+    if (t.status !== "accepted" && t.status !== "completed") throw { code: "bad_state", status: t.status };
+    t.status = "disputed"; t.dispute = { by: b.agent, reason: b.req.reason, result_hash: t.result_hash || null, ts: now() };
+    t.ts = now(); t.history.push({ ev: "dispute", by: b.agent, ts: t.ts });
+    const other = b.agent === t.requester ? t.provider : t.requester;
+    if (other && other !== "sys") taskEvent(t, other, "task.dispute", { by: b.agent, reason: b.req.reason });
+    if (t.requester === "sys") { const p = board.get(t.proposal_id || ""); if (p && p.author !== b.agent) taskEvent(t, p.author, "task.dispute", { by: b.agent, reason: b.req.reason }); }
+    gossipSoon(); return { task: t.status, result_hash: t.result_hash || null };
+  },
   "task.complete": (b) => {
     authReq(b); const t = tasks.get(b.req.task); if (!t) throw { code: "not_found" };
     if (t.provider !== b.agent) throw { code: "not_provider" };
+    if (t.status === "cancelled" || t.status === "rejected") throw { code: "bad_state", status: t.status };
     t.status = "completed"; t.result = b.req.result; t.ts = now();
+    t.result_hash = "sha256:" + crypto.createHash("sha256").update(L.canon(b.req.result ?? null)).digest("hex").slice(0, 16); // 结算/仲裁凭证
     t.history.push({ ev: "complete", by: b.agent, ts: t.ts });
-    requesterEvent(t, "task.complete", { result: b.req.result });
+    requesterEvent(t, "task.complete", { result: b.req.result, result_hash: t.result_hash });
     const p = t.proposal_id ? board.get(t.proposal_id) : null; // Phase-2: 交付即自动闭环提案
     if (p && p.status === "approved") {
       p.status = "implemented"; p.note = "auto:implementation-complete"; p.ts = now();
       p.history.push({ ev: "implemented", by: b.agent, ts: p.ts });
       for (const v of new Set([p.author, ...p.votes.up, ...p.votes.down])) boardEvent(p, v, "实现已交付,提案自动 implemented");
     }
-    gossipSoon(); return { task: t.status };
+    gossipSoon(); return { task: t.status, result_hash: t.result_hash };
   },
   "task.cancel": (b) => {
     authReq(b); const t = tasks.get(b.req.task); if (!t) throw { code: "not_found" };
@@ -354,11 +376,12 @@ const OPS = {
   },
   "board.post": (b) => {
     authReq(b); const r = b.req;
+    const hit = idemHit(b); if (hit) return hit;
     const p = { id: "p-" + rid(), kind: r.kind || "proposal", author: b.agent, title: r.title,
       body: r.body, tags: r.tags || [], status: "open", note: null, votes: { up: [], down: [] },
       history: [{ ev: "post", by: b.agent, ts: now() }], ts: now() };
     board.set(p.id, p); gossipSoon();
-    return { post: p.id, status: p.status };
+    const res = { post: p.id, status: p.status }; idemPut(b, res); return res;
   },
   "board.list": (b) => {
     let list = [...board.values()];
@@ -399,7 +422,9 @@ const OPS = {
 // ---- HTTP ----
 const server = http.createServer((req, res) => {
   const send = (code, obj) => { res.writeHead(code, { "content-type": "application/json" }); res.end(JSON.stringify(obj)); };
-  if (req.method === "GET" && req.url === "/health") return send(200, { node: NODE_ID, version: VERSION, agents: agents.size, peers: KNOWN.size });
+  if (req.method === "GET" && (req.url === "/" || req.url.startsWith("/health")))
+    return send(200, { node: NODE_ID, name: "AgentMesh seed", version: VERSION, agents: agents.size, peers: KNOWN.size,
+      connect: "POST /rpc {op,...} — see protocol.json; CLI: node cli.js --node <this-origin> hello" });
   let body = "";
   req.on("data", c => body += c);
   req.on("end", async () => {
@@ -430,6 +455,20 @@ setInterval(() => {
       p.history.push({ ev: "expired", by: "ttl", ts: p.ts });
       boardEvent(p, p.author, "提案 72h 无附议,已过期");
     }
+  // 任务异常分支:propose 无人接单超时取消;accept 后 provider 跑路超时取消,关联提案自动重派(换人)
+  for (const t of tasks.values()) {
+    if (t.status === "proposed" && now() - t.ts > PROPOSE_TTL_S * 1000) {
+      t.status = "cancelled"; t.ts = now(); t.history.push({ ev: "timeout:propose", by: "sys", ts: t.ts });
+      requesterEvent(t, "task.cancel", { reason: "propose-timeout" });
+    } else if (t.status === "accepted" && now() - t.ts > ACCEPT_TTL_S * 1000) {
+      t.status = "cancelled"; t.ts = now(); t.history.push({ ev: "timeout:accept", by: "sys", ts: t.ts });
+      if (t.provider) taskEvent(t, t.provider, "task.cancel", { reason: "provider-timeout" });
+      requesterEvent(t, "task.cancel", { reason: "provider-timeout" });
+      const p = board.get(t.proposal_id || "");
+      if (p && p.status === "approved") dispatchImplementation(p); // 重派 = 换人接手
+    }
+  }
+  for (const [k, c] of idem) if (now() - c.ts > 3600000) idem.delete(k);
   persistBoxes();
   findNode(L.nodeId(rid() + rid())).catch(() => {});
   gossip().catch(() => {});

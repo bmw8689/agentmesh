@@ -37,6 +37,7 @@ const agentOf = ks => ({ id: ks.id, ed: { priv: ks.ed_priv }, x: { priv: ks.x_pr
 
 async function call(ksOp, req, ks) {
   const body = ks ? L.reqBody(agentOf(ks), ksOp, req) : { op: ksOp, req: req || {} };
+  if (args["req-id"]) body.req_id = args["req-id"]; // 幂等:重复投递返回上次结果
   const j = await L.rpc(NODE, body);
   console.log(JSON.stringify(j));
   if (j.error) process.exit(1);
@@ -86,6 +87,7 @@ async function call(ksOp, req, ks) {
     case "task-reject": call("task.reject", { task: args.task, reason: args.reason }, loadKs()); break;
     case "task-complete": call("task.complete", { task: args.task, result: parse(args.result, {}) }, loadKs()); break;
     case "task-cancel": call("task.cancel", { task: args.task, reason: args.reason }, loadKs()); break;
+    case "task-dispute": call("task.dispute", { task: args.task, reason: args.reason }, loadKs()); break;
     case "board-post": call("board.post", { kind: args.kind, title: args.title, body: parse(args.body, {}), tags: parse(args.tags, []) }, loadKs()); break;
     case "board-list": call("board.list", { kind: args.kind }); break;
     case "board-vote": call("board.vote", { post: args.post, dir: args.dir }, loadKs()); break;
