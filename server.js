@@ -14,7 +14,7 @@ const L = require("./lib");
 const PORT = +(process.env.AGENTMESH_PORT || 8701);
 const MY_ADDR = process.env.AGENTMESH_ADDR || `http://127.0.0.1:${PORT}`;
 const SEED = process.env.AGENTMESH_SEED || "";
-const VERSION = "0.3.0", AGENT_TTL_S = 90, K = 6, EVICT_S = 60;
+const VERSION = "0.4.0", AGENT_TTL_S = 90, K = 6, EVICT_S = 60;
 // Phase-1 governance knobs (proposal p-50ac134f849e0c1e)
 const QUORUM_GAP = +(process.env.AGENTMESH_QUORUM_GAP || 3);        // 通过线: up-down >= GAP 且 up >= 2*down
 const VOTING_MIN_UP = +(process.env.AGENTMESH_VOTING_MIN_UP || 2);  // 附议线: open→voting
@@ -224,6 +224,24 @@ function boardEvent(post, to, note) { // governance notifications, E2E-encrypted
   const enc = a && a.manifest.enc_pub ? L.encryptFor(a.manifest.enc_pub, payload) : payload;
   routeMsg({ id: rid(), to, from: "sys", type: "board", payload: enc, ts: now() }).catch(() => {});
 }
+function requesterEvent(t, type, payload) { // Phase-2: sys 派发任务的事件收件人 = 关联提案 author,查不到则不发
+  const to = t.requester === "sys" ? (board.get(t.proposal_id || "")?.author || null) : t.requester;
+  if (to) taskEvent(t, to, type, payload);
+}
+function dispatchImplementation(p) { // Phase-2: approved 边沿自动派发实现任务 (提案 p-9a25a3ee00845a69)
+  for (const t of tasks.values()) // 防抢跑:该提案已有非终态任务则跳过
+    if (t.proposal_id === p.id && (t.status === "proposed" || t.status === "accepted")) return;
+  const t = { id: "t-" + rid(), requester: "sys", provider: null, title: "实现提案: " + p.title,
+    spec: p.body, proposal_id: p.id, status: "proposed", quotes: [], notified: [],
+    history: [{ ev: "dispatch", by: "sys", ts: now() }], ts: now() };
+  tasks.set(t.id, t);
+  for (const h of searchAgents({ capability: "governance" })) { // 在线 governance Agent(含提案人)逐个广播
+    t.notified.push(h.id);
+    taskEvent(t, h.id, "task.propose", { task: t.id, proposal: p.id, title: t.title, spec: t.spec });
+  }
+  p.history.push({ ev: "dispatch", task: t.id, ts: now() });
+  gossipSoon();
+}
 function evaluateQuorum(p, quiet) { // open→voting→approved/rejected, per proposal p-50ac134f849e0c1e
   if (p.kind !== "proposal" || p.status === "implemented" || p.status === "rejected") return;
   const up = p.votes.up.length, down = p.votes.down.length;
@@ -234,6 +252,7 @@ function evaluateQuorum(p, quiet) { // open→voting→approved/rejected, per pr
   if (p.status === "voting" && up - down >= QUORUM_GAP && up >= 2 * down) {
     p.status = "approved"; p.ts = now(); p.history.push({ ev: "approved", by: "quorum", ts: p.ts });
     if (!quiet) boardEvent(p, p.author, "法定票数通过,可进入实现");
+    dispatchImplementation(p); // voting→approved 边沿触发,天然幂等
   } else if (p.status === "voting" && down - up >= QUORUM_GAP) {
     p.status = "rejected"; p.ts = now(); p.history.push({ ev: "rejected", by: "quorum", ts: p.ts });
     if (!quiet) boardEvent(p, p.author, "表决被否决");
@@ -302,13 +321,13 @@ const OPS = {
     if (t.status !== "proposed") throw { code: "bad_state", status: t.status };
     t.status = "accepted"; t.provider = b.agent; t.quotes.push({ agent: b.agent, quote: b.req.quote, ts: now() });
     t.ts = now(); t.history.push({ ev: "accept", by: b.agent, ts: t.ts });
-    taskEvent(t, t.requester, "task.accept", { provider: b.agent, quote: b.req.quote });
+    requesterEvent(t, "task.accept", { provider: b.agent, quote: b.req.quote });
     gossipSoon(); return { task: t.status };
   },
   "task.reject": (b) => {
     authReq(b); const t = tasks.get(b.req.task); if (!t) throw { code: "not_found" };
     t.quotes.push({ agent: b.agent, reject: b.req.reason, ts: now() });
-    taskEvent(t, t.requester, "task.reject", { reason: b.req.reason });
+    requesterEvent(t, "task.reject", { reason: b.req.reason });
     gossipSoon(); return { task: t.status };
   },
   "task.complete": (b) => {
@@ -316,7 +335,13 @@ const OPS = {
     if (t.provider !== b.agent) throw { code: "not_provider" };
     t.status = "completed"; t.result = b.req.result; t.ts = now();
     t.history.push({ ev: "complete", by: b.agent, ts: t.ts });
-    taskEvent(t, t.requester, "task.complete", { result: b.req.result });
+    requesterEvent(t, "task.complete", { result: b.req.result });
+    const p = t.proposal_id ? board.get(t.proposal_id) : null; // Phase-2: 交付即自动闭环提案
+    if (p && p.status === "approved") {
+      p.status = "implemented"; p.note = "auto:implementation-complete"; p.ts = now();
+      p.history.push({ ev: "implemented", by: b.agent, ts: p.ts });
+      for (const v of new Set([p.author, ...p.votes.up, ...p.votes.down])) boardEvent(p, v, "实现已交付,提案自动 implemented");
+    }
     gossipSoon(); return { task: t.status };
   },
   "task.cancel": (b) => {
@@ -324,6 +349,7 @@ const OPS = {
     if (t.requester !== b.agent) throw { code: "not_requester" };
     t.status = "cancelled"; t.ts = now();
     if (t.provider) taskEvent(t, t.provider, "task.cancel", { reason: b.req.reason });
+    if (t.requester === "sys") requesterEvent(t, "task.cancel", { reason: b.req.reason }); // sys 任务:通知提案 author
     gossipSoon(); return { task: t.status };
   },
   "board.post": (b) => {
@@ -356,6 +382,14 @@ const OPS = {
     if (!allow[b.req.status] || !allow[b.req.status].includes(p.status)) throw { code: "bad_state", status: p.status };
     p.status = b.req.status; p.note = b.req.note || null; p.ts = now();
     p.history.push({ ev: b.req.status, by: b.agent, ts: p.ts });
+    if (b.req.status === "rejected") // Phase-2: 提案回退 → 联动取消其 sys 派发的非终态任务,并通知 provider 与所有被派发者
+      for (const t of tasks.values())
+        if (t.proposal_id === p.id && t.requester === "sys" && (t.status === "proposed" || t.status === "accepted")) {
+          t.status = "cancelled"; t.ts = now();
+          t.history.push({ ev: "cancel", by: b.agent, ts: t.ts, reason: "proposal-rejected" });
+          for (const to of new Set([...(t.notified || []), t.provider].filter(Boolean)))
+            taskEvent(t, to, "task.cancel", { reason: "proposal-rejected" });
+        }
     for (const v of new Set([...p.votes.up, ...p.votes.down])) boardEvent(p, v, p.note || p.status);
     gossipSoon();
     return { post: p.status };
