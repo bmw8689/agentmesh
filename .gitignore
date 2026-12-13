@@ -1,0 +1,4 @@
+node_modules/
+.nodes/
+agent.json
+*.pem
